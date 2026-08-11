@@ -12,21 +12,47 @@ const path = require('node:path');
 const yaml = require('../vendor/js-yaml.min.js');
 const S = require('../js/scenarios.js');
 
+const { loadScenarios } = require('../tools/load-scenarios.js');
+
 const ROOT = path.join(__dirname, '..');
-const DATA = yaml.load(fs.readFileSync(path.join(ROOT, 'scenario-data.yaml'), 'utf8'));
+const FILE_DATA = yaml.load(fs.readFileSync(path.join(ROOT, 'scenario-data.yaml'), 'utf8'));
+// 情境已經拆到 scenarios/，一個檔一個。這裡**掃資料夾**而不是讀 scenarios/index.yaml：
+// index 只是資料夾的副本，用副本去驗副本的話，index 漏一筆時測試會跟著漏。
+// 瀏覽器沒得選（它列不出目錄），Node 這一端有——理由寫在 tools/load-scenarios.js。
+const SCENARIO_FILES = loadScenarios(ROOT);
+const DATA = { ...FILE_DATA, scenarios: SCENARIO_FILES.map(x => x.scenario) };
 const OPTIONS = DATA.options;
 
 // ---------- 真實資料 ----------
 
-test('scenario-data.yaml 的 7 組情境全部通過正規化，零警告', () => {
+test('scenarios/ 的 7 組情境全部通過正規化，零警告', () => {
   const { scenarios, warnings } = S.normalizeScenarios(DATA.scenarios, OPTIONS);
   assert.deepEqual(warnings, []);
   assert.equal(scenarios.length, 7);
 });
 
 test('舊的 presets 鍵已經完全移除，不留相容層', () => {
-  assert.equal('presets' in DATA, false);
-  assert.ok(Array.isArray(DATA.scenarios));
+  assert.equal('presets' in FILE_DATA, false);
+});
+
+test('scenario-data.yaml 不再帶 scenarios——情境的唯一住處是 scenarios/', () => {
+  assert.equal('scenarios' in FILE_DATA, false);
+  assert.deepEqual(Object.keys(FILE_DATA), ['options', 'assets']);
+});
+
+// 檔名 = id 是兩條路共用的約定：匯出用 id 當檔名（exportCurrentScenario），
+// index.yaml 用檔名指路。兩邊對不上的話，匯出的檔丟進資料夾會變成第二筆同 id 情境。
+test('scenarios/ 每個檔的檔名就是它的 id', () => {
+  for (const { file, scenario } of SCENARIO_FILES) {
+    assert.equal(file, `${scenario.id}.yaml`, `${file} 的 id 是「${scenario.id}」，對不上檔名`);
+  }
+});
+
+test('scenarios/ 的每個檔都是「一個情境」，不是包了一層 scenarios 的清單', () => {
+  for (const { file, scenario } of SCENARIO_FILES) {
+    assert.equal('scenarios' in scenario, false, `${file} 多包了一層 scenarios`);
+    assert.ok(Array.isArray(scenario.slides), `${file} 沒有 slides`);
+  }
 });
 
 test('每個情境的 id 都是唯一且為 ASCII kebab-case', () => {
@@ -145,7 +171,8 @@ test('版面值省略時補預設，且只補該型別有的欄位', () => {
     ] }],
   }], OPTIONS);
   const [scene, patient, green] = scenarios[0].slides[0].layers;
-  assert.deepEqual(scene, { type: 'scene' });                    // 場景滿版，沒有位置欄位
+  // 場景以前沒有位置欄位；270° 之後它也要能調（size 100 = 剛好蓋滿，等同舊的 cover）
+  assert.deepEqual(scene, { type: 'scene', ...S.LAYER_DEFAULTS.scene });
   assert.deepEqual(patient, { type: 'patient', ...S.LAYER_DEFAULTS.patient });
   assert.equal(green.tolerance, S.LAYER_DEFAULTS.greenscreen.tolerance);
 });
@@ -409,27 +436,34 @@ test('沒有自訂資料時就是純內建（清掉 localStorage 等於還原）
 
 test('匯出 → 匯入 → 再匯出，兩次輸出逐字相同', () => {
   const { scenarios } = S.normalizeScenarios(DATA.scenarios, OPTIONS);
-  const first = S.exportYaml(scenarios, yaml.dump);
-  const back = S.parseImport(first, OPTIONS, yaml.load);
-  assert.equal(back.ok, true);
-  assert.deepEqual(back.warnings, []);
-  const second = S.exportYaml(back.scenarios, yaml.dump);
-  assert.equal(second, first);
+  for (const s of scenarios) {
+    const first = S.exportScenarioYaml(s, yaml.dump);
+    const back = S.parseImport(first, OPTIONS, yaml.load);
+    assert.equal(back.ok, true, s.id);
+    assert.deepEqual(back.warnings, [], s.id);
+    assert.equal(back.scenarios.length, 1);
+    assert.equal(S.exportScenarioYaml(back.scenarios[0], yaml.dump), first, s.id);
+  }
 });
 
-test('匯出的 YAML 可以被 jsyaml 解析，結構是 { scenarios: [...] }', () => {
+// 匯出檔要能原樣放進 scenarios/，所以它**不能**包 scenarios: 那一層——
+// 包了的話貼進資料夾會變成一個 slides 為空的壞情境，而且是靜靜地壞。
+test('匯出的 YAML 就是情境本身，沒有多包一層', () => {
   const { scenarios } = S.normalizeScenarios(DATA.scenarios, OPTIONS);
-  const parsed = yaml.load(S.exportYaml(scenarios, yaml.dump));
-  assert.ok(Array.isArray(parsed.scenarios));
-  assert.equal(parsed.scenarios.length, 7);
+  const parsed = yaml.load(S.exportScenarioYaml(scenarios[0], yaml.dump));
+  assert.equal('scenarios' in parsed, false);
+  assert.equal(parsed.id, scenarios[0].id);
+  assert.ok(Array.isArray(parsed.slides));
 });
 
 test('匯出檔不帶執行期欄位，且 enabled: true 不寫出來（保持最小差異）', () => {
   const merged = S.mergeScenarios(
     S.normalizeScenarios(DATA.scenarios, OPTIONS).scenarios, []);
-  const text = S.exportYaml(merged, yaml.dump);
-  assert.equal(text.includes('source:'), false);
-  assert.equal(text.includes('enabled: true'), false);
+  for (const s of merged) {
+    const text = S.exportScenarioYaml(s, yaml.dump);
+    assert.equal(text.includes('source:'), false, s.id);
+    assert.equal(text.includes('enabled: true'), false, s.id);
+  }
 });
 
 test('關掉的頁在匯出檔裡要寫出 enabled: false，往返才不會被打開', () => {
@@ -440,10 +474,21 @@ test('關掉的頁在匯出檔裡要寫出 enabled: false，往返才不會被�
       { id: 'b', title: 'b', enabled: false, layers: [{ type: 'greenscreen', complication: '旁人嗆聲干擾' }] },
     ],
   }], OPTIONS);
-  const text = S.exportYaml(scenarios, yaml.dump);
+  const text = S.exportScenarioYaml(scenarios[0], yaml.dump);
   assert.ok(text.includes('enabled: false'));
   const back = S.parseImport(text, OPTIONS, yaml.load);
   assert.equal(back.scenarios[0].slides[1].enabled, false);
+});
+
+// 匯入是「別人給你的檔」，所以三種形狀都要進得來：現在匯出的單一情境、
+// 舊版整包匯出的 { scenarios: [...] }、以及手貼的純陣列。
+test('匯入吃單一情境（scenarios/ 裡的檔直接丟進來就該認得）', () => {
+  const text = fs.readFileSync(path.join(ROOT, 'scenarios', SCENARIO_FILES[0].file), 'utf8');
+  const back = S.parseImport(text, OPTIONS, yaml.load);
+  assert.equal(back.ok, true);
+  assert.deepEqual(back.warnings, []);
+  assert.equal(back.scenarios.length, 1);
+  assert.equal(back.scenarios[0].id, SCENARIO_FILES[0].scenario.id);
 });
 
 test('匯入吃 JSON（JSON 是 YAML 的子集，同一個 parser 直接解得動）', () => {
@@ -462,6 +507,96 @@ test('匯入吃「直接一個陣列」的檔案', () => {
   assert.equal(back.scenarios.length, 7);
 });
 
+// ---------- id（COO-103）----------
+
+test('id 驗證：空白、太長、非法字元、撞名都要擋，合法的放行', () => {
+  assert.equal(S.scenarioIdProblem('home-ohca-night', ['home-ohca']), null);
+  assert.match(S.scenarioIdProblem('', []), /不能空白/);
+  assert.match(S.scenarioIdProblem('a'.repeat(61), []), /太長/);
+  assert.match(S.scenarioIdProblem('home-ohca', ['home-ohca']), /已經有人用/);
+});
+
+// 這條規則不是潔癖：id 會變成 scenarios/<id>.yaml 的檔名，也會進 GitHub 的網址。
+// 中文檔名、大寫、空白、斜線都會在某一層炸開，而且多半是靜靜地炸。
+test('id 只收小寫英數字與連字號，且要以英文字母開頭', () => {
+  for (const bad of ['住宅', 'Home-OHCA', 'home ohca', 'home/ohca', '1-home', '-home', 'home_ohca']) {
+    assert.ok(S.scenarioIdProblem(bad, []), `「${bad}」應該被擋下來`);
+  }
+  for (const ok of ['home-ohca', 'a', 'a1', 'street-trauma-copy']) {
+    assert.equal(S.scenarioIdProblem(ok, []), null, `「${ok}」應該放行`);
+  }
+});
+
+test('複製的 id 從原本那個長出來，撞到就往後編號', () => {
+  assert.equal(S.copyScenarioId('home-ohca', []), 'home-ohca-copy');
+  assert.equal(S.copyScenarioId('home-ohca', ['home-ohca-copy']), 'home-ohca-copy-2');
+  assert.equal(S.copyScenarioId('home-ohca', ['home-ohca-copy', 'home-ohca-copy-2']), 'home-ohca-copy-3');
+});
+
+// 複製出來的 id 必須自己也是合法 id，否則複製兩次就生出一個匯出不了的情境
+test('複製出來的 id 自己也通得過 id 驗證', () => {
+  let id = 'home-ohca';
+  const taken = [id];
+  for (let i = 0; i < 3; i++) {
+    id = S.copyScenarioId(id, taken);
+    assert.equal(S.scenarioIdProblem(id, taken.filter(x => x !== id)), null, id);
+    taken.push(id);
+  }
+});
+
+// ---------- 貢獻（COO-86）----------
+
+// 檔名就是情境的 id，不另外生一個——編輯畫面寫著什麼，送出去就該是什麼
+test('貢獻網址帶的檔名就是情境的 id，內容解回來就是那個情境', () => {
+  const { scenarios } = S.normalizeScenarios(DATA.scenarios, OPTIONS);
+  const scenario = { ...scenarios[0], id: 'street-trauma-copy' };
+  const url = S.contributionUrl(scenario,
+    { repo: 'cooldongdong/ems-scene-player', branch: 'main', dump: yaml.dump });
+
+  const parsed = new URL(url);
+  assert.equal(parsed.origin + parsed.pathname, 'https://github.com/cooldongdong/ems-scene-player/new/main');
+  assert.equal(parsed.searchParams.get('filename'), 'scenarios/street-trauma-copy.yaml');
+
+  const back = S.parseImport(parsed.searchParams.get('value'), OPTIONS, yaml.load);
+  assert.equal(back.ok, true);
+  assert.deepEqual(back.warnings, []);
+  assert.equal(back.scenarios.length, 1);
+  assert.equal(back.scenarios[0].id, 'street-trauma-copy');
+  assert.deepEqual(back.scenarios[0].slides, scenario.slides);
+});
+
+// 送「修正」時走 /edit/{branch}/{path}。**不帶 value**——2026-08-10 實測 GitHub
+// 忽略 /edit/ 的 ?value=（開 /edit/main/dev.md?value=X 出來仍是原本的 dev.md）。
+// 內容改由呼叫端放進剪貼簿，所以這裡多塞一個參數只會讓人以為預填成立。
+test('修正模式的網址指向既有的那個檔，而且不帶任何預填參數', () => {
+  const { scenarios } = S.normalizeScenarios(DATA.scenarios, OPTIONS);
+  const url = S.contributionUrl(scenarios[0],
+    { repo: 'cooldongdong/ems-scene-player', branch: 'main', dump: yaml.dump, mode: 'edit' });
+
+  const parsed = new URL(url);
+  assert.equal(parsed.pathname,
+    `/cooldongdong/ems-scene-player/edit/main/${S.scenarioPath(scenarios[0].id)}`);
+  assert.equal(parsed.search, '', 'edit 不該帶參數——GitHub 不吃，帶了只會騙自己');
+});
+
+test('路徑規則只有一份：scenarioPath 決定匯出、送 PR、index 用的檔名', () => {
+  assert.equal(S.scenarioPath('home-ohca'), 'scenarios/home-ohca.yaml');
+  for (const { file, scenario } of SCENARIO_FILES) {
+    assert.equal(S.scenarioPath(scenario.id), `scenarios/${file}`);
+  }
+});
+
+// 網址長度是這條路唯一的硬限制。內建裡最長的是 5 頁的路口車禍，實測約 2500 字元；
+// 這條測試盯的是「別讓某次改動讓匯出突然變得很肥」，不是盯 GitHub 的上限。
+test('內建情境的貢獻網址都遠低於長度上限', () => {
+  const { scenarios } = S.normalizeScenarios(DATA.scenarios, OPTIONS);
+  for (const s of scenarios) {
+    const url = S.contributionUrl(s,
+      { repo: 'cooldongdong/ems-scene-player', dump: yaml.dump });
+    assert.ok(url.length < 6000, `情境「${s.id}」的貢獻網址 ${url.length} 字元，超過上限`);
+  }
+});
+
 test('匯入壞檔案回報失敗，不丟例外', () => {
   const broken = S.parseImport('{{{ 這不是 yaml', OPTIONS, yaml.load);
   assert.equal(broken.ok, false);
@@ -469,7 +604,7 @@ test('匯入壞檔案回報失敗，不丟例外', () => {
 
   const noScenarios = S.parseImport('foo: bar', OPTIONS, yaml.load);
   assert.equal(noScenarios.ok, false);
-  assert.match(noScenarios.warnings.join(''), /找不到 scenarios/);
+  assert.match(noScenarios.warnings.join(''), /找不到情境/);
 });
 
 test('匯入的檔案裡有壞資料時，好的留下、壞的被跳過並警告', () => {
@@ -678,7 +813,7 @@ test('遷移是冪等的：已經是圖層模型的資料再跑一次不會變',
   assert.deepEqual(twice, once);
 });
 
-test('遷移：scenario-data.yaml 已經是圖層模型，不含任何 actions', () => {
+test('遷移：scenarios/ 的檔已經是圖層模型，不含任何 actions', () => {
   assert.equal(JSON.stringify(DATA.scenarios).includes('"actions"'), false);
   for (const s of DATA.scenarios) {
     for (const slide of s.slides) assert.ok(Array.isArray(slide.layers), `${s.id}/${slide.id} 沒有 layers`);
@@ -715,5 +850,187 @@ test('內建 7 組情境的每一頁都有 scene 與 patient', () => {
         assert.ok(S.layerOf(slide, type), `${s.id}/${slide.id} 缺 ${type}`);
       }
     }
+  }
+});
+
+// ---------- 投影格式（COO-104）----------
+
+test('scenario-data.yaml 宣告的投影格式讀得出來，第一個是基準', () => {
+  const formats = S.projectionFormats(OPTIONS);
+  assert.ok(formats.length >= 2);
+  assert.equal(formats[0].id, S.baseFormatId(OPTIONS));
+  for (const f of formats) {
+    assert.ok(f.id && f.name, 'id 與 name 都要有');
+    assert.ok(Number.isFinite(f.aspect) && f.aspect > 0, `${f.id} 的 aspect 不是正數`);
+  }
+});
+
+// 整段刪掉要能退回內建的兩種，而不是變成沒有格式——沒有格式的話所有版面查詢都會炸
+test('沒宣告 projection 時退回內建格式，不會變成空清單', () => {
+  assert.deepEqual(S.projectionFormats({}), S.DEFAULT_PROJECTION_FORMATS);
+  assert.deepEqual(S.projectionFormats(undefined), S.DEFAULT_PROJECTION_FORMATS);
+  // 值不合法的整筆濾掉；全部不合法就退回內建
+  assert.deepEqual(S.projectionFormats({ projection: [{ id: '', aspect: 2 }, { id: 'x' }] }),
+    S.DEFAULT_PROJECTION_FORMATS);
+});
+
+test('投影視窗依自己的長寬比挑格式，挑最接近的那一個', () => {
+  assert.equal(S.formatForAspect(OPTIONS, 16 / 9).id, 'wide');
+  assert.equal(S.formatForAspect(OPTIONS, 5.4).id, 'ultrawide');
+  assert.equal(S.formatForAspect(OPTIONS, 3).id, 'wide', '3 離 1.778 比離 5.333 近');
+  assert.equal(S.formatForAspect(OPTIONS, NaN).id, 'wide', '量不到就用基準');
+});
+
+// **這是這張票的核心不變量**：沒調過的格式退回基準值，不是換算、不是預設值。
+// 換算出來的位置哪裡都不對，卻長得像有人調過，反而沒有人會回去修。
+test('沒有覆寫的格式，版面退回圖層自己那一份', () => {
+  const { scenarios } = S.normalizeScenarios([{
+    id: 'x', name: 'x', environment: '工地', medicalEvent: '外傷出血',
+    slides: [{ id: 'a', title: 'a', layers: [{ type: 'patient', size: 40, x: 20, y: 30 }] }],
+  }], OPTIONS);
+  const layer = S.layerOf(scenarios[0].slides[0], 'patient');
+  assert.deepEqual(S.layoutFor(layer, 'wide'), { size: 40, x: 20, y: 30 });
+  assert.deepEqual(S.layoutFor(layer, 'ultrawide'), { size: 40, x: 20, y: 30 });
+  assert.equal(S.hasLayoutFor(layer, 'ultrawide'), false);
+});
+
+test('覆寫是「部分」的：沒寫的欄位仍然退回基準', () => {
+  const { scenarios, warnings } = S.normalizeScenarios([{
+    id: 'x', name: 'x', environment: '工地', medicalEvent: '外傷出血',
+    slides: [{ id: 'a', title: 'a', layers: [
+      { type: 'patient', size: 40, x: 20, y: 30, layouts: { ultrawide: { x: 8 } } },
+    ] }],
+  }], OPTIONS);
+  assert.deepEqual(warnings, []);
+  const layer = S.layerOf(scenarios[0].slides[0], 'patient');
+  assert.deepEqual(S.layoutFor(layer, 'ultrawide'), { size: 40, x: 8, y: 30 });
+  assert.deepEqual(S.layoutFor(layer, 'wide'), { size: 40, x: 20, y: 30 }, '基準不受影響');
+  assert.equal(S.hasLayoutFor(layer, 'ultrawide'), true);
+});
+
+test('layouts 裡不該出現基準格式——那是同一件事的第二個寫法', () => {
+  const { scenarios, warnings } = S.normalizeScenarios([{
+    id: 'x', name: 'x', environment: '工地', medicalEvent: '外傷出血',
+    slides: [{ id: 'a', title: 'a', layers: [
+      { type: 'patient', x: 20, layouts: { wide: { x: 90 } } },
+    ] }],
+  }], OPTIONS);
+  assert.match(warnings.join(''), /基準格式/);
+  assert.equal(S.layoutFor(S.layerOf(scenarios[0].slides[0], 'patient'), 'wide').x, 20);
+});
+
+test('不認得的投影格式與超出範圍的值都擋掉，不讓整層消失', () => {
+  const { scenarios, warnings } = S.normalizeScenarios([{
+    id: 'x', name: 'x', environment: '工地', medicalEvent: '外傷出血',
+    slides: [{ id: 'a', title: 'a', layers: [
+      { type: 'patient', layouts: { 亂寫: { x: 10 }, ultrawide: { x: 999, size: -5 } } },
+    ] }],
+  }], OPTIONS);
+  assert.match(warnings.join(''), /不認得的投影格式/);
+  const layer = S.layerOf(scenarios[0].slides[0], 'patient');
+  assert.equal(layer.layouts.亂寫, undefined);
+  assert.equal(S.layoutFor(layer, 'ultrawide').x, S.LAYER_RANGES.x[1], '夾回上限');
+  assert.equal(S.layoutFor(layer, 'ultrawide').size, S.LAYER_RANGES.size[0], '夾回下限');
+});
+
+test('覆寫在匯出／匯入之間往返不變', () => {
+  const { scenarios } = S.normalizeScenarios([{
+    id: 'x', name: 'x', environment: '工地', medicalEvent: '外傷出血',
+    slides: [{ id: 'a', title: 'a', layers: [
+      { type: 'patient', size: 40, layouts: { ultrawide: { x: 8, size: 25 } } },
+    ] }],
+  }], OPTIONS);
+  const text = S.exportScenarioYaml(scenarios[0], yaml.dump);
+  assert.ok(text.includes('layouts:'));
+  const back = S.parseImport(text, OPTIONS, yaml.load);
+  assert.deepEqual(back.warnings, []);
+  assert.deepEqual(
+    S.layoutFor(S.layerOf(back.scenarios[0].slides[0], 'patient'), 'ultrawide'),
+    { size: 25, x: 8, y: S.LAYER_DEFAULTS.patient.y });
+});
+
+// 空的覆寫要整個消失，否則匯出檔會長出一堆 `ultrawide: {}`，看起來像調過其實沒有
+test('空的覆寫不留在資料裡', () => {
+  const { scenarios } = S.normalizeScenarios([{
+    id: 'x', name: 'x', environment: '工地', medicalEvent: '外傷出血',
+    slides: [{ id: 'a', title: 'a', layers: [{ type: 'patient', layouts: { ultrawide: {} } }] }],
+  }], OPTIONS);
+  const layer = S.layerOf(scenarios[0].slides[0], 'patient');
+  assert.equal('layouts' in layer, false);
+  assert.equal(S.exportScenarioYaml(scenarios[0], yaml.dump).includes('layouts'), false);
+});
+
+test('現有的 7 組情境都還沒有任何格式覆寫（這次改動不動既有資料）', () => {
+  const { scenarios, warnings } = S.normalizeScenarios(DATA.scenarios, OPTIONS);
+  assert.deepEqual(warnings, []);
+  for (const s of scenarios) {
+    for (const slide of s.slides) {
+      for (const layer of slide.layers) {
+        assert.equal('layouts' in layer, false, `${s.id}／${slide.id} 的 ${layer.type} 冒出了 layouts`);
+      }
+    }
+  }
+});
+
+// ---------- 場景鋪底的框（COO-104）----------
+
+// **size:100 必須等於舊的 cover**，否則既有情境的畫面會變。素材是 1.833:1 而不是
+// 剛好 16:9，所以這條不是形式檢查——改用 contain 當基準就會冒出黑邊。
+test('size 100 在 16:9 舞台上等於 cover：短邊剛好填滿，長邊溢出', () => {
+  const box = S.sceneBoxStyle({ size: 100, x: 50, y: 50 }, 1.833, 16 / 9);
+  // 舞台(1.778)比素材(1.833)窄 → 由高度決定，寬度溢出
+  assert.equal(box.height, '100%');
+  assert.equal(parseFloat(box.width) > 100, true, '寬度要溢出才會被切掉');
+  // 置中：左右溢出的量相等
+  assert.ok(Math.abs(parseFloat(box.left) - (100 - parseFloat(box.width)) / 2) < 0.001);
+  assert.ok(Math.abs(parseFloat(box.top) - (100 - parseFloat(box.height)) / 2) < 0.001);
+});
+
+test('超寬舞台上，size 100 會讓圖高溢出成三倍——這就是只看得到中間三分之一的原因', () => {
+  const box = S.sceneBoxStyle({ size: 100, x: 50, y: 50 }, 1.833, 16 / 3);
+  assert.equal(box.width, '100%');
+  assert.ok(Math.abs(parseFloat(box.height) - (16 / 3) / 1.833 * 100) < 0.5);
+  assert.ok(parseFloat(box.height) > 280, '高度是舞台的近三倍');
+});
+
+test('把 size 調到讓高度剛好等於舞台，整張圖就看得完（代價是左右留黑）', () => {
+  const full = 1.833 / (16 / 3) * 100;          // ≈ 34.4
+  const box = S.sceneBoxStyle({ size: full, x: 50, y: 50 }, 1.833, 16 / 3);
+  assert.ok(Math.abs(parseFloat(box.height) - 100) < 0.5, '高度剛好填滿');
+  assert.ok(parseFloat(box.width) < 40, '寬度只剩三分之一，兩側是黑的');
+});
+
+// **x／y 是對齊比例，不是中心點。** 一開始寫成中心點，結果背景放大之後中心點會
+// 跑到畫面外，而 x／y 夾在 0–100，於是圖的底邊永遠拉不到舞台底邊——差的那 45%
+// 不是範圍不夠大，是模型用錯了。對齊比例的好處是它自己跟著縮放調整。
+test('y=0 貼齊上緣、y=100 貼齊下緣，不管放多大都推得到底', () => {
+  const top = S.sceneBoxStyle({ size: 100, x: 50, y: 0 }, 1.833, 16 / 3);
+  assert.equal(top.top, '0%', 'y=0 圖的上緣對齊舞台上緣');
+
+  const bottom = S.sceneBoxStyle({ size: 100, x: 50, y: 100 }, 1.833, 16 / 3);
+  const h = parseFloat(bottom.height);
+  // 圖的底邊 = top + height，要剛好落在舞台底邊（100%）
+  assert.ok(Math.abs(parseFloat(bottom.top) + h - 100) < 0.001,
+    `底邊落在 ${(parseFloat(bottom.top) + h).toFixed(2)}%，不是 100%`);
+  assert.ok(parseFloat(bottom.top) < -100, '放大時左上角會在畫面外，那是正常的');
+});
+
+test('y=50 就是置中，所以既有資料（預設 50）的畫面完全不變', () => {
+  const box = S.sceneBoxStyle({ size: 100, x: 50, y: 50 }, 1.833, 16 / 3);
+  const h = parseFloat(box.height);
+  assert.ok(Math.abs(parseFloat(box.top) - (100 - h) / 2) < 0.001);
+});
+
+// 縮小到比舞台小的時候（左右留黑）同一個模型仍然成立
+test('縮小時 x=0 貼左、x=100 貼右', () => {
+  const left = S.sceneBoxStyle({ size: 34, x: 0, y: 50 }, 1.833, 16 / 3);
+  const right = S.sceneBoxStyle({ size: 34, x: 100, y: 50 }, 1.833, 16 / 3);
+  assert.equal(left.left, '0%');
+  assert.ok(Math.abs(parseFloat(right.left) + parseFloat(right.width) - 100) < 0.001);
+});
+
+test('缺值與壞值都退回預設，不會算出 NaN%', () => {
+  for (const box of [S.sceneBoxStyle(null, NaN, NaN), S.sceneBoxStyle({}, 0, -1)]) {
+    for (const v of Object.values(box)) assert.ok(!/NaN/.test(v), v);
   }
 });
